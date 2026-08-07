@@ -1,0 +1,411 @@
+"""
+Eight LangGraph nodes for the RAG pipeline.
+
+Node map
+--------
+1. ingest_documents   – load PDF / DOCX / EML
+2. detect_domain      – classify Legal / Insurance / HR / Finance
+3. chunk_and_index    – 1000-char chunks → per-job Qdrant collection
+4. generate_subqueries – create 3–5 search sub-queries
+5. retrieve           – concurrent top-5 semantic search (asyncio)
+6. rerank_hits        – CrossEncoder re-rank + dedupe
+7. generate_answers   – dual-persona Analyst + Auditor (GPT-4.1 mini)
+8. self_correct       – quality check; branch back if needed
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from app.chunker import chunk_sections
+from app.config import settings, has_openai_key
+from app.document_loader import load_documents
+from app.graph.state import GraphState
+from app.qdrant_store import create_collection, search, upsert_chunks
+from app.reranker import deduplicate_hits, rerank
+
+logger = logging.getLogger(__name__)
+
+DOMAINS = ["Legal", "Insurance", "HR", "Finance"]
+
+
+def _llm() -> ChatOpenAI:
+    """Create a ChatOpenAI client (GPT-4.1 mini by default)."""
+    return ChatOpenAI(
+        model=settings.openai_model,
+        api_key=settings.openai_api_key or None,
+        temperature=0.2,
+    )
+
+
+# ===================================================================
+# 1. Ingest documents
+# ===================================================================
+
+def ingest_documents(state: GraphState) -> GraphState:
+    """Load PDF, DOCX, and EML files into plain-text sections."""
+    logger.info("[%s] ingest_documents", state.get("job_id"))
+    try:
+        sections = load_documents(state["file_paths"])
+        if not sections:
+            return {**state, "error": "No text could be extracted from the uploaded files.", "done": True}
+        return {**state, "sections": sections, "error": None}
+    except Exception as exc:
+        return {**state, "error": f"Ingest failed: {exc}", "done": True}
+
+
+# ===================================================================
+# 2. Detect domain
+# ===================================================================
+
+DOMAIN_KEYWORDS: dict[str, list[str]] = {
+    "Legal": [
+        "contract", "clause", "liability", "jurisdiction", "plaintiff",
+        "defendant", "indemnif", "agreement", "whereas", "statute", "court",
+    ],
+    "Insurance": [
+        "premium", "policyholder", "coverage", "deductible", "claim",
+        "underwrit", "insured", "beneficiary", "actuarial", "rider",
+    ],
+    "HR": [
+        "employee", "payroll", "onboarding", "benefits", "leave",
+        "performance review", "hiring", "termination", "hr policy", "workforce",
+    ],
+    "Finance": [
+        "revenue", "balance sheet", "invoice", "fiscal", "audit",
+        "equity", "cash flow", "budget", "profit", "accounts payable",
+    ],
+}
+
+
+def detect_domain(state: GraphState) -> GraphState:
+    """
+    Auto-detect document domain using keyword scoring + optional LLM tie-break.
+    Falls back to keyword-only if no API key is set.
+    """
+    logger.info("[%s] detect_domain", state.get("job_id"))
+    sections = state.get("sections") or []
+    sample = " ".join(s["text"][:500] for s in sections[:5]).lower()
+
+    scores = {
+        domain: sum(1 for kw in kws if kw in sample)
+        for domain, kws in DOMAIN_KEYWORDS.items()
+    }
+    best = max(scores, key=scores.get)
+    best_score = scores[best]
+
+    # If scores are tied / very low, ask the LLM (when available)
+    if best_score < 2 and has_openai_key():
+        try:
+            llm = _llm()
+            prompt = (
+                "Classify the following document excerpt into exactly one domain: "
+                "Legal, Insurance, HR, or Finance.\n"
+                "Reply with ONLY the domain name.\n\n"
+                f"Excerpt:\n{sample[:1500]}"
+            )
+            reply = llm.invoke([HumanMessage(content=prompt)]).content.strip()
+            for d in DOMAINS:
+                if d.lower() in reply.lower():
+                    best = d
+                    break
+        except Exception as exc:
+            logger.warning("LLM domain detection failed, using keywords: %s", exc)
+
+    return {**state, "domain": best}
+
+
+# ===================================================================
+# 3. Chunk and index into Qdrant
+# ===================================================================
+
+def chunk_and_index(state: GraphState) -> GraphState:
+    """Chunk text (1000 / 200 overlap) and upsert into a per-job Qdrant collection."""
+    logger.info("[%s] chunk_and_index", state.get("job_id"))
+    try:
+        chunks = chunk_sections(state["sections"])
+        if not chunks:
+            return {**state, "error": "Chunking produced no text chunks.", "done": True}
+
+        create_collection(state["job_id"])
+        n = upsert_chunks(state["job_id"], chunks)
+        return {**state, "chunks": chunks, "num_indexed": n}
+    except Exception as exc:
+        return {**state, "error": f"Indexing failed: {exc}", "done": True}
+
+
+# ===================================================================
+# 4. Generate sub-queries
+# ===================================================================
+
+def generate_subqueries(state: GraphState) -> GraphState:
+    """Create 3–5 focused sub-queries from the user question."""
+    logger.info("[%s] generate_subqueries (loop=%s)", state.get("job_id"), state.get("correction_loop", 0))
+    question = state["question"]
+    domain = state.get("domain", "General")
+    correction_hint = state.get("correction_reason", "")
+
+    # Default fallback sub-queries (work without an API key)
+    fallback = [
+        question,
+        f"{domain} perspective: {question}",
+        f"Key clauses related to: {question}",
+        f"Obligations and exceptions for: {question}",
+    ]
+
+    if not has_openai_key():
+        return {**state, "sub_queries": fallback[:4]}
+
+    try:
+        llm = _llm()
+        system = (
+            "You generate search sub-queries for a document RAG system. "
+            "Given a user question and document domain, produce 3 to 5 short, "
+            "diverse search queries that would help retrieve relevant clauses. "
+            "Return a JSON array of strings only. No markdown."
+        )
+        user = f"Domain: {domain}\nQuestion: {question}"
+        if correction_hint:
+            user += f"\nPrevious search was weak because: {correction_hint}. Diversify the queries."
+
+        reply = llm.invoke(
+            [SystemMessage(content=system), HumanMessage(content=user)]
+        ).content.strip()
+
+        # Strip markdown fences if the model wraps them
+        cleaned = reply.strip("`").removeprefix("json").strip()
+        queries = json.loads(cleaned)
+        if not isinstance(queries, list) or not queries:
+            queries = fallback
+        queries = [str(q) for q in queries][:5]
+        if len(queries) < 3:
+            queries = (queries + fallback)[:4]
+    except Exception as exc:
+        logger.warning("Sub-query generation failed, using fallback: %s", exc)
+        queries = fallback[:4]
+
+    return {**state, "sub_queries": queries}
+
+
+# ===================================================================
+# 5. Concurrent retrieve
+# ===================================================================
+
+async def _search_one(job_id: str, query: str, top_k: int) -> list[dict[str, Any]]:
+    """Run one Qdrant search in a thread so we don't block the event loop."""
+    return await asyncio.to_thread(search, job_id, query, top_k)
+
+
+async def _retrieve_all(job_id: str, queries: list[str], top_k: int) -> list[dict[str, Any]]:
+    """Fire all sub-query searches concurrently with asyncio."""
+    tasks = [_search_one(job_id, q, top_k) for q in queries]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    hits: list[dict[str, Any]] = []
+    for result in results:
+        if isinstance(result, Exception):
+            logger.warning("Search task failed: %s", result)
+            continue
+        hits.extend(result)
+    return hits
+
+
+def retrieve(state: GraphState) -> GraphState:
+    """Execute top-5 semantic search over each sub-query concurrently."""
+    logger.info("[%s] retrieve (%d sub-queries)", state.get("job_id"), len(state.get("sub_queries") or []))
+    try:
+        hits = asyncio.run(
+            _retrieve_all(state["job_id"], state["sub_queries"], settings.top_k)
+        )
+        return {**state, "raw_hits": hits}
+    except Exception as exc:
+        return {**state, "error": f"Retrieval failed: {exc}", "done": True}
+
+
+# ===================================================================
+# 6. Re-rank + dedupe
+# ===================================================================
+
+def rerank_hits(state: GraphState) -> GraphState:
+    """Deduplicate hits, then re-rank with CrossEncoder and drop weak ones."""
+    logger.info("[%s] rerank_hits", state.get("job_id"))
+    unique = deduplicate_hits(state.get("raw_hits") or [])
+
+    # Re-rank against the original question (best single relevance signal)
+    ranked = rerank(state["question"], unique)
+    return {**state, "ranked_hits": ranked}
+
+
+# ===================================================================
+# 7. Generate dual-persona answers
+# ===================================================================
+
+def _build_context(hits: list[dict[str, Any]]) -> str:
+    """Format ranked hits into a numbered context block for the LLM."""
+    lines = []
+    for i, h in enumerate(hits, start=1):
+        score = h.get("rerank_score", h.get("score", 0))
+        lines.append(
+            f"[{i}] source={h.get('source')} page={h.get('page')} score={score:.3f}\n"
+            f"{h.get('text', '')}"
+        )
+    return "\n\n".join(lines)
+
+
+def _parse_persona_json(raw: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
+    """Parse LLM JSON into a PersonaAnswer-like dict with safe defaults."""
+    try:
+        cleaned = raw.strip().strip("`").removeprefix("json").strip()
+        data = json.loads(cleaned)
+    except Exception:
+        data = {
+            "answer": raw.strip(),
+            "confidence": 0.4,
+            "citations": [],
+            "justification": ["Model returned non-JSON; raw text used as answer."],
+        }
+
+    # Attach real clause text when citation indices are given
+    citations = []
+    for c in data.get("citations") or []:
+        if isinstance(c, dict):
+            citations.append(
+                {
+                    "source": c.get("source", "unknown"),
+                    "clause": c.get("clause", ""),
+                    "score": float(c.get("score", 0.0)),
+                }
+            )
+        elif isinstance(c, int) and 1 <= c <= len(hits):
+            h = hits[c - 1]
+            citations.append(
+                {
+                    "source": h.get("source", "unknown"),
+                    "clause": h.get("text", "")[:400],
+                    "score": float(h.get("rerank_score", h.get("score", 0))),
+                }
+            )
+
+    return {
+        "answer": data.get("answer", ""),
+        "confidence": float(data.get("confidence", 0.5)),
+        "citations": citations,
+        "justification": list(data.get("justification") or []),
+    }
+
+
+def _persona_prompt(role: str, domain: str, question: str, context: str) -> list:
+    """Build system + user messages for Analyst or Auditor."""
+    if role == "Analyst":
+        system = (
+            f"You are a senior {domain} Analyst. Answer the question using ONLY the "
+            "provided context. Be practical and clear. "
+            "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
+            "citations (list of {source, clause, score}), justification (list of steps)."
+        )
+    else:
+        system = (
+            f"You are a skeptical {domain} Auditor. Review the question and context. "
+            "Flag gaps, risks, and missing evidence. Challenge weak claims. "
+            "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
+            "citations (list of {source, clause, score}), justification (list of steps)."
+        )
+
+    user = (
+        f"Domain: {domain}\nQuestion: {question}\n\n"
+        f"Context passages:\n{context}\n\n"
+        "Respond with JSON only."
+    )
+    return [SystemMessage(content=system), HumanMessage(content=user)]
+
+
+def generate_answers(state: GraphState) -> GraphState:
+    """Produce Analyst + Auditor answers with confidence, citations, justification."""
+    logger.info("[%s] generate_answers", state.get("job_id"))
+    hits = state.get("ranked_hits") or []
+    domain = state.get("domain", "General")
+    question = state["question"]
+    context = _build_context(hits) if hits else "(No relevant passages retrieved.)"
+
+    # Offline / no-key fallback so the pipeline still runs for demos
+    if not has_openai_key():
+        demo = {
+            "answer": (
+                f"[Demo mode — set OPENAI_API_KEY] Based on {len(hits)} passages "
+                f"in the {domain} domain for: {question}"
+            ),
+            "confidence": 0.35 if hits else 0.1,
+            "citations": [
+                {
+                    "source": h.get("source", "unknown"),
+                    "clause": h.get("text", "")[:300],
+                    "score": float(h.get("rerank_score", 0)),
+                }
+                for h in hits[:3]
+            ],
+            "justification": [
+                "Retrieved and re-ranked document passages.",
+                "OPENAI_API_KEY not set — returning structured demo answer.",
+            ],
+        }
+        return {**state, "analyst": demo, "auditor": {**demo, "answer": "Auditor demo: verify sources before relying on this answer."}}
+
+    try:
+        llm = _llm()
+        analyst_raw = llm.invoke(_persona_prompt("Analyst", domain, question, context)).content
+        auditor_raw = llm.invoke(_persona_prompt("Auditor", domain, question, context)).content
+        analyst = _parse_persona_json(analyst_raw, hits)
+        auditor = _parse_persona_json(auditor_raw, hits)
+        return {**state, "analyst": analyst, "auditor": auditor}
+    except Exception as exc:
+        return {**state, "error": f"Answer generation failed: {exc}", "done": True}
+
+
+# ===================================================================
+# 8. Self-correct (quality gate + branching signal)
+# ===================================================================
+
+def self_correct(state: GraphState) -> GraphState:
+    """
+    Check answer quality. If weak, set needs_correction=True so the graph
+    routes back to generate_subqueries (self-correction branch).
+    """
+    logger.info("[%s] self_correct", state.get("job_id"))
+    loop = int(state.get("correction_loop") or 0)
+    analyst = state.get("analyst") or {}
+    hits = state.get("ranked_hits") or []
+
+    # Demo mode has fixed low confidence — retrying won't help without an LLM
+    if not has_openai_key():
+        return {
+            **state,
+            "needs_correction": False,
+            "correction_reason": "",
+            "done": True,
+        }
+
+    reasons: list[str] = []
+    if not hits:
+        reasons.append("No passages survived re-ranking.")
+    if float(analyst.get("confidence") or 0) < 0.45:
+        reasons.append(f"Analyst confidence too low ({analyst.get('confidence')}).")
+    if not analyst.get("citations"):
+        reasons.append("Analyst answer has no citations.")
+    if not (analyst.get("answer") or "").strip():
+        reasons.append("Analyst answer is empty.")
+
+    needs = bool(reasons) and loop < settings.max_correction_loops
+
+    return {
+        **state,
+        "needs_correction": needs,
+        "correction_reason": " ".join(reasons),
+        "correction_loop": loop + 1 if needs else loop,
+        "done": not needs,
+    }
