@@ -7,6 +7,7 @@ FastAPI entrypoint — two REST endpoints behind a Celery + Redis queue.
 
 from __future__ import annotations
 
+import re
 import shutil
 import uuid
 from pathlib import Path
@@ -37,14 +38,24 @@ app.add_middleware(
 )
 
 
+def _safe_filename(name: str) -> str:
+    """Keep the extension; strip path separators and odd characters for Windows safety."""
+    # Normalize Windows/Unix separators before taking the basename
+    base = name.replace("\\", "/").split("/")[-1]
+    stem = Path(base).stem
+    ext = Path(base).suffix.lower()
+    stem = re.sub(r"[^\w.\- ]+", "_", stem).strip() or "upload"
+    return f"{stem}{ext}"
+
+
 @app.on_event("startup")
 def _ensure_upload_dir() -> None:
-    Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+    settings.upload_path.mkdir(parents=True, exist_ok=True)
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok"}
+    return {"status": "ok", "upload_dir": str(settings.upload_path)}
 
 
 @app.post("/jobs", response_model=JobSubmitResponse)
@@ -61,12 +72,12 @@ async def submit_job(
         raise HTTPException(status_code=400, detail="At least one file is required.")
 
     job_id = str(uuid.uuid4())
-    job_dir = Path(settings.upload_dir) / job_id
+    job_dir = settings.upload_path / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
     saved_paths: list[str] = []
     for upload in files:
-        name = upload.filename or "upload.bin"
+        name = _safe_filename(upload.filename or "upload.bin")
         ext = Path(name).suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -74,9 +85,10 @@ async def submit_job(
                 status_code=400,
                 detail=f"Unsupported file type '{ext}'. Allowed: {sorted(SUPPORTED_EXTENSIONS)}",
             )
-        dest = job_dir / name
+        dest = (job_dir / name).resolve()
         with dest.open("wb") as out:
             shutil.copyfileobj(upload.file, out)
+        # Absolute path so Celery workers find the file even if CWD differs (common on Windows)
         saved_paths.append(str(dest))
 
     # Offload to Celery + Redis — use job_id as Celery task_id for easy polling

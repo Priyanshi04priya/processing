@@ -25,7 +25,11 @@ def load_document(file_path: str | Path) -> list[dict[str, Any]]:
     Returns a list of dicts:
         {"text": "...", "source": "file.pdf", "page": 1}
     """
-    path = Path(file_path)
+    # Resolve so Windows relative paths / mixed slashes still work
+    path = Path(str(file_path)).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Uploaded file not found: {path}")
+
     ext = path.suffix.lower()
 
     if ext == ".pdf":

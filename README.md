@@ -131,3 +131,11 @@ sample_docs/           # Example EML
 2. Self-correction re-runs sub-query generation up to `MAX_CORRECTION_LOOPS` (default 2).
 3. Keep Redis and Qdrant running via Docker — the API and Celery worker need both.
 4. First run downloads embedding + CrossEncoder models (one-time, ~100MB).
+5. **Windows:** start Celery with the solo pool (prefork does not work well on Windows):
+
+```bash
+celery -A app.celery_app.celery_app worker --loglevel=info --pool=solo
+```
+
+6. Uploaded files are saved under an **absolute** `uploads/` path so the Celery worker
+   always finds them, even if you start processes from different folders.
