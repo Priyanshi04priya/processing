@@ -38,9 +38,13 @@ class Settings(BaseSettings):
     chunk_size: int = 1000
     chunk_overlap: int = 200
 
-    top_k: int = 5
-    min_rerank_score: float = 0.3
-    max_correction_loops: int = 2
+    # Retrieve more candidates, then keep top_k after re-ranking
+    retrieve_k: int = 10
+    top_k: int = 6
+    # ms-marco scores: keep mild filter but always retain at least min_keep
+    min_rerank_score: float = 0.0
+    min_keep_hits: int = 3
+    max_correction_loops: int = 3
 
     # Embedding model used for Qdrant vectors
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"

@@ -2,7 +2,7 @@
 Cross-encoder re-ranker using ms-marco-MiniLM-L-6-v2.
 
 Takes (query, document) pairs and scores how relevant each document is.
-Low-scoring hits are dropped before generation.
+Always keeps at least a few best hits so generation is never empty-handed.
 """
 
 from __future__ import annotations
@@ -26,24 +26,20 @@ def rerank(
     hits: list[dict[str, Any]],
     min_score: float | None = None,
     top_k: int | None = None,
+    min_keep: int | None = None,
 ) -> list[dict[str, Any]]:
     """
     Re-rank retrieval hits and drop low-relevance ones.
 
-    Args:
-        query:     the user (or sub-) query
-        hits:      list of {text, source, page, ...} dicts
-        min_score: drop hits below this CrossEncoder score
-        top_k:     keep at most this many after re-ranking
-
-    Returns:
-        Hits sorted by rerank_score descending, with low scores removed.
+    Always keeps at least `min_keep` highest-scoring hits (even if below threshold)
+    so the LLM still has evidence to work with.
     """
     if not hits:
         return []
 
     min_score = min_score if min_score is not None else settings.min_rerank_score
     top_k = top_k or settings.top_k
+    min_keep = min_keep if min_keep is not None else settings.min_keep_hits
 
     model = get_reranker()
     pairs = [(query, h["text"]) for h in hits]
@@ -55,9 +51,13 @@ def rerank(
         item["rerank_score"] = float(score)
         scored.append(item)
 
-    # Sort high → low, then filter
     scored.sort(key=lambda x: x["rerank_score"], reverse=True)
     filtered = [h for h in scored if h["rerank_score"] >= min_score]
+
+    # Never return empty if we had candidates — keep best few
+    if len(filtered) < min_keep:
+        filtered = scored[: max(min_keep, min(top_k, len(scored)))]
+
     return filtered[:top_k]
 
 

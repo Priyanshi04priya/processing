@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 from langchain_openai import ChatOpenAI
@@ -36,11 +37,11 @@ DOMAINS = ["Legal", "Insurance", "HR", "Finance"]
 
 
 def _llm() -> ChatOpenAI:
-    """Create a ChatOpenAI client (GPT-4.1 mini by default)."""
+    """Create a ChatOpenAI client (GPT-4.1 mini by default). Low temp = more faithful."""
     return ChatOpenAI(
         model=settings.openai_model,
         api_key=settings.openai_api_key or None,
-        temperature=0.2,
+        temperature=0,
     )
 
 
@@ -209,11 +210,20 @@ def generate_subqueries(state: GraphState) -> GraphState:
     )
 
     # Default fallback sub-queries (work without an API key)
+    # Include raw + resolved + keyword-ish variants for better recall
+    tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", resolved) if t.lower() not in {
+        "the", "and", "for", "what", "how", "who", "when", "where", "with", "from",
+        "this", "that", "have", "describe", "explain", "brief", "whole", "detail",
+        "want", "you", "please",
+    }]
+    keyword_query = " ".join(tokens[:8]) if tokens else resolved
+
     fallback = [
         resolved,
-        f"{domain} perspective: {resolved}",
-        f"Key clauses related to: {resolved}",
-        f"Obligations and exceptions for: {resolved}",
+        keyword_query,
+        f"{domain}: {resolved}",
+        f"definition features overview of {keyword_query}",
+        f"Key details about {keyword_query}",
     ]
 
     if not has_openai_key():
@@ -275,11 +285,15 @@ async def _retrieve_all(job_id: str, queries: list[str], top_k: int) -> list[dic
 
 
 def retrieve(state: GraphState) -> GraphState:
-    """Execute top-5 semantic search over each sub-query concurrently."""
+    """Execute semantic search over each sub-query concurrently (retrieve_k each)."""
     logger.info("[%s] retrieve (%d sub-queries)", state.get("job_id"), len(state.get("sub_queries") or []))
     try:
         hits = asyncio.run(
-            _retrieve_all(state["job_id"], state["sub_queries"], settings.top_k)
+            _retrieve_all(
+                state["job_id"],
+                state["sub_queries"],
+                getattr(settings, "retrieve_k", settings.top_k),
+            )
         )
         return {**state, "raw_hits": hits}
     except Exception as exc:
@@ -368,34 +382,39 @@ def _persona_prompt(
     resolved_question: str | None = None,
 ) -> list:
     """Build system + user messages for Analyst or Auditor."""
+    shared_rules = (
+        "STRICT GROUNDING RULES:\n"
+        "1. Use ONLY facts that appear in the Context passages below.\n"
+        "2. Do NOT use outside/world knowledge. If the docs don't say it, don't invent it.\n"
+        "3. Prefer short quotes from the context and name the source file.\n"
+        "4. If context is partial, answer what IS supported and clearly say what is missing.\n"
+        "5. Follow-ups like 'describe it' must use chat history to resolve the topic, "
+        "then answer from the documents — never claim the question is unclear if history names it.\n"
+        "6. Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
+        "citations (list of {source, clause, score}), justification (list of steps)."
+    )
+
     if role == "Analyst":
         system = (
-            f"You are a senior {domain} Analyst. Answer using ONLY the provided document context. "
-            "If the latest question is a follow-up (e.g. 'describe it', 'explain more'), "
-            "use the chat history to understand what 'it' refers to, then answer from the documents. "
-            "Do NOT say the question is unclear if chat history already identifies the topic. "
-            "Do NOT invent product facts that are not in the context. "
-            "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
-            "citations (list of {source, clause, score}), justification (list of steps)."
+            f"You are a careful {domain} Analyst reading uploaded documents.\n"
+            "Give a clear, accurate answer grounded in the passages.\n"
+            f"{shared_rules}"
         )
     else:
         system = (
-            f"You are a skeptical {domain} Auditor. Use chat history to resolve follow-ups, "
-            "then verify claims against the document context only. "
-            "Flag gaps and missing evidence. Do not dismiss a follow-up as ambiguous "
-            "when prior turns already named the topic. "
-            "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
-            "citations (list of {source, clause, score}), justification (list of steps)."
+            f"You are a skeptical {domain} Auditor reviewing the same documents.\n"
+            "Confirm what the docs support, flag weak/missing evidence, and avoid speculation.\n"
+            f"{shared_rules}"
         )
 
     hist_block = _format_history(history or [], limit=4) or "(none)"
     user = (
         f"Domain: {domain}\n"
         f"Latest user question: {question}\n"
-        f"Resolved question for retrieval: {resolved_question or question}\n\n"
-        f"Chat history (earlier turns in this session):\n{hist_block}\n\n"
-        f"Context passages from the uploaded documents:\n{context}\n\n"
-        "Respond with JSON only."
+        f"Resolved question: {resolved_question or question}\n\n"
+        f"Chat history:\n{hist_block}\n\n"
+        f"Context passages (ONLY source of truth):\n{context}\n\n"
+        "Write the answer using only those passages. JSON only."
     )
     return [SystemMessage(content=system), HumanMessage(content=user)]
 
@@ -541,6 +560,7 @@ def self_correct(state: GraphState) -> GraphState:
     loop = int(state.get("correction_loop") or 0)
     analyst = state.get("analyst") or {}
     hits = state.get("ranked_hits") or []
+    answer = (analyst.get("answer") or "").strip().lower()
 
     # Demo mode has fixed low confidence — retrying won't help without an LLM
     if not has_openai_key():
@@ -553,13 +573,34 @@ def self_correct(state: GraphState) -> GraphState:
 
     reasons: list[str] = []
     if not hits:
-        reasons.append("No passages survived re-ranking.")
-    if float(analyst.get("confidence") or 0) < 0.45:
+        reasons.append("No passages survived re-ranking — broaden search terms.")
+    if float(analyst.get("confidence") or 0) < 0.5:
         reasons.append(f"Analyst confidence too low ({analyst.get('confidence')}).")
-    if not analyst.get("citations"):
-        reasons.append("Analyst answer has no citations.")
-    if not (analyst.get("answer") or "").strip():
+    if hits and not analyst.get("citations"):
+        reasons.append("Hits exist but Analyst returned no citations — ground the answer.")
+    if not answer:
         reasons.append("Analyst answer is empty.")
+
+    # Evasive / non-answers even when we retrieved evidence
+    evasive_markers = (
+        "unclear",
+        "lack of context",
+        "lacks sufficient context",
+        "no relevant context",
+        "please provide",
+        "cannot be generated",
+        "not possible to",
+        "ambiguous",
+    )
+    if hits and any(m in answer for m in evasive_markers):
+        reasons.append(
+            "Answer looks evasive despite retrieved passages — search with more "
+            "specific document keywords and quote the passages."
+        )
+
+    # Very short generic answers with evidence available
+    if hits and len(answer) < 80:
+        reasons.append("Answer is too short given available passages.")
 
     needs = bool(reasons) and loop < settings.max_correction_loops
 
