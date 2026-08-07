@@ -144,23 +144,80 @@ def chunk_and_index(state: GraphState) -> GraphState:
 # 4. Generate sub-queries
 # ===================================================================
 
+def _format_history(history: list[dict[str, str]], limit: int = 4) -> str:
+    if not history:
+        return ""
+    lines = []
+    for turn in history[-limit:]:
+        q = (turn.get("question") or "").strip()
+        a = (turn.get("answer") or "").strip()
+        if q:
+            lines.append(f"User: {q}")
+        if a:
+            lines.append(f"Assistant: {a[:500]}")
+    return "\n".join(lines)
+
+
+def _resolve_followup_question(question: str, history: list[dict[str, str]], domain: str) -> str:
+    """
+    Turn vague follow-ups ("describe it whole") into a clear standalone question
+    using earlier conversation turns.
+    """
+    if not history:
+        return question
+
+    # Cheap heuristic fallback without LLM
+    fallback = question
+    last_q = (history[-1].get("question") or "").strip()
+    if last_q and len(question.split()) <= 12:
+        low = question.lower()
+        if any(w in low for w in ("it", "this", "that", "them", "above", "same", "whole", "more", "detail")):
+            fallback = f"{question} (regarding: {last_q})"
+
+    if not has_openai_key():
+        return fallback
+
+    try:
+        llm = _llm()
+        hist = _format_history(history)
+        prompt = (
+            "Rewrite the latest user message into ONE clear standalone question "
+            "for searching a document. Resolve pronouns like it/this/that using the chat history. "
+            "Keep the user's intent. Return ONLY the rewritten question text.\n\n"
+            f"Domain: {domain}\n"
+            f"Chat history:\n{hist}\n\n"
+            f"Latest user message: {question}"
+        )
+        rewritten = llm.invoke([HumanMessage(content=prompt)]).content.strip()
+        rewritten = rewritten.strip('"').strip("'")
+        return rewritten or fallback
+    except Exception as exc:
+        logger.warning("Follow-up rewrite failed: %s", exc)
+        return fallback
+
+
 def generate_subqueries(state: GraphState) -> GraphState:
-    """Create 3–5 focused sub-queries from the user question."""
+    """Create 3–5 focused sub-queries from the user question (with chat context)."""
     logger.info("[%s] generate_subqueries (loop=%s)", state.get("job_id"), state.get("correction_loop", 0))
-    question = state["question"]
+    raw_question = state["question"]
     domain = state.get("domain", "General")
     correction_hint = state.get("correction_reason", "")
+    history = state.get("chat_history") or []
+
+    resolved = state.get("resolved_question") or _resolve_followup_question(
+        raw_question, history, domain
+    )
 
     # Default fallback sub-queries (work without an API key)
     fallback = [
-        question,
-        f"{domain} perspective: {question}",
-        f"Key clauses related to: {question}",
-        f"Obligations and exceptions for: {question}",
+        resolved,
+        f"{domain} perspective: {resolved}",
+        f"Key clauses related to: {resolved}",
+        f"Obligations and exceptions for: {resolved}",
     ]
 
     if not has_openai_key():
-        return {**state, "sub_queries": fallback[:4]}
+        return {**state, "resolved_question": resolved, "sub_queries": fallback[:4]}
 
     try:
         llm = _llm()
@@ -170,7 +227,9 @@ def generate_subqueries(state: GraphState) -> GraphState:
             "diverse search queries that would help retrieve relevant clauses. "
             "Return a JSON array of strings only. No markdown."
         )
-        user = f"Domain: {domain}\nQuestion: {question}"
+        user = f"Domain: {domain}\nQuestion: {resolved}"
+        if history:
+            user += f"\nRecent chat context:\n{_format_history(history, limit=2)}"
         if correction_hint:
             user += f"\nPrevious search was weak because: {correction_hint}. Diversify the queries."
 
@@ -178,7 +237,6 @@ def generate_subqueries(state: GraphState) -> GraphState:
             [SystemMessage(content=system), HumanMessage(content=user)]
         ).content.strip()
 
-        # Strip markdown fences if the model wraps them
         cleaned = reply.strip("`").removeprefix("json").strip()
         queries = json.loads(cleaned)
         if not isinstance(queries, list) or not queries:
@@ -190,7 +248,7 @@ def generate_subqueries(state: GraphState) -> GraphState:
         logger.warning("Sub-query generation failed, using fallback: %s", exc)
         queries = fallback[:4]
 
-    return {**state, "sub_queries": queries}
+    return {**state, "resolved_question": resolved, "sub_queries": queries}
 
 
 # ===================================================================
@@ -237,8 +295,9 @@ def rerank_hits(state: GraphState) -> GraphState:
     logger.info("[%s] rerank_hits", state.get("job_id"))
     unique = deduplicate_hits(state.get("raw_hits") or [])
 
-    # Re-rank against the original question (best single relevance signal)
-    ranked = rerank(state["question"], unique)
+    # Prefer the resolved (context-aware) question for re-ranking
+    query = state.get("resolved_question") or state["question"]
+    ranked = rerank(query, unique)
     return {**state, "ranked_hits": ranked}
 
 
@@ -300,26 +359,42 @@ def _parse_persona_json(raw: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _persona_prompt(role: str, domain: str, question: str, context: str) -> list:
+def _persona_prompt(
+    role: str,
+    domain: str,
+    question: str,
+    context: str,
+    history: list[dict[str, str]] | None = None,
+    resolved_question: str | None = None,
+) -> list:
     """Build system + user messages for Analyst or Auditor."""
     if role == "Analyst":
         system = (
-            f"You are a senior {domain} Analyst. Answer the question using ONLY the "
-            "provided context. Be practical and clear. "
+            f"You are a senior {domain} Analyst. Answer using ONLY the provided document context. "
+            "If the latest question is a follow-up (e.g. 'describe it', 'explain more'), "
+            "use the chat history to understand what 'it' refers to, then answer from the documents. "
+            "Do NOT say the question is unclear if chat history already identifies the topic. "
+            "Do NOT invent product facts that are not in the context. "
             "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
             "citations (list of {source, clause, score}), justification (list of steps)."
         )
     else:
         system = (
-            f"You are a skeptical {domain} Auditor. Review the question and context. "
-            "Flag gaps, risks, and missing evidence. Challenge weak claims. "
+            f"You are a skeptical {domain} Auditor. Use chat history to resolve follow-ups, "
+            "then verify claims against the document context only. "
+            "Flag gaps and missing evidence. Do not dismiss a follow-up as ambiguous "
+            "when prior turns already named the topic. "
             "Return STRICT JSON with keys: answer (string), confidence (0-1 float), "
             "citations (list of {source, clause, score}), justification (list of steps)."
         )
 
+    hist_block = _format_history(history or [], limit=4) or "(none)"
     user = (
-        f"Domain: {domain}\nQuestion: {question}\n\n"
-        f"Context passages:\n{context}\n\n"
+        f"Domain: {domain}\n"
+        f"Latest user question: {question}\n"
+        f"Resolved question for retrieval: {resolved_question or question}\n\n"
+        f"Chat history (earlier turns in this session):\n{hist_block}\n\n"
+        f"Context passages from the uploaded documents:\n{context}\n\n"
         "Respond with JSON only."
     )
     return [SystemMessage(content=system), HumanMessage(content=user)]
@@ -429,17 +504,23 @@ def generate_answers(state: GraphState) -> GraphState:
     hits = state.get("ranked_hits") or []
     domain = state.get("domain", "General")
     question = state["question"]
+    resolved = state.get("resolved_question") or question
+    history = state.get("chat_history") or []
     context = _build_context(hits) if hits else "(No relevant passages retrieved.)"
 
     # No API key → still show useful excerpts from the documents
     if not has_openai_key():
-        analyst, auditor = _extractive_demo_answers(question, domain, hits)
+        analyst, auditor = _extractive_demo_answers(resolved, domain, hits)
         return {**state, "analyst": analyst, "auditor": auditor}
 
     try:
         llm = _llm()
-        analyst_raw = llm.invoke(_persona_prompt("Analyst", domain, question, context)).content
-        auditor_raw = llm.invoke(_persona_prompt("Auditor", domain, question, context)).content
+        analyst_raw = llm.invoke(
+            _persona_prompt("Analyst", domain, question, context, history, resolved)
+        ).content
+        auditor_raw = llm.invoke(
+            _persona_prompt("Auditor", domain, question, context, history, resolved)
+        ).content
         analyst = _parse_persona_json(analyst_raw, hits)
         auditor = _parse_persona_json(auditor_raw, hits)
         return {**state, "analyst": analyst, "auditor": auditor}

@@ -208,12 +208,29 @@ def _run_session_index(session_id: str, file_paths: list[str], file_names: list[
     )
 
 
-def _run_ask_job(ask_id: str, session_id: str, question: str, domain: str, files: list[str]) -> None:
+def _run_ask_job(
+    ask_id: str,
+    session_id: str,
+    question: str,
+    domain: str,
+    files: list[str],
+    history: list[dict] | None = None,
+) -> None:
     from app.graph.workflow import run_ask_only
 
     _set_ask(ask_id, {"job_id": ask_id, "status": "running", "question": question, "domain": domain})
-    final = run_ask_only(job_id=session_id, question=question, domain=domain)
-    _set_ask(ask_id, _shape_ask_result(ask_id, question, final, files))
+    final = run_ask_only(
+        job_id=session_id,
+        question=question,
+        domain=domain,
+        chat_history=history or [],
+    )
+    shaped = _shape_ask_result(ask_id, question, final, files)
+    # Surface how the follow-up was understood
+    meta = dict(shaped.get("metadata") or {})
+    meta["resolved_question"] = final.get("resolved_question") or question
+    shaped["metadata"] = meta
+    _set_ask(ask_id, shaped)
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +322,11 @@ def ask_session(session_id: str, body: AskRequest) -> AskSubmitResponse:
         )
 
     ask_id = str(uuid.uuid4())
+    history = [
+        {"question": h.get("question", ""), "answer": h.get("answer", "")}
+        for h in (body.history or [])
+        if (h.get("question") or h.get("answer"))
+    ]
     _set_ask(ask_id, {"job_id": ask_id, "status": "queued", "question": question})
     threading.Thread(
         target=_run_ask_job,
@@ -314,6 +336,7 @@ def ask_session(session_id: str, body: AskRequest) -> AskSubmitResponse:
             question,
             session.get("domain") or "General",
             session.get("files") or [],
+            history,
         ),
         daemon=True,
         name=f"ask-{ask_id[:8]}",

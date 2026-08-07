@@ -133,23 +133,28 @@ def run_ingest_only(job_id: str, file_paths: list[str]) -> dict:
     return state
 
 
-def run_ask_only(job_id: str, question: str, domain: str) -> dict:
+def run_ask_only(
+    job_id: str,
+    question: str,
+    domain: str,
+    chat_history: list[dict] | None = None,
+) -> dict:
     """
     Ask path for an already-indexed session.
     Starts at sub-queries (skips ingest/index) so you can ask many questions
-    on the same documents.
+    on the same documents. Uses chat_history for follow-up understanding.
     """
     state: GraphState = {
         "job_id": job_id,
         "question": question,
         "file_paths": [],
         "domain": domain,
+        "chat_history": chat_history or [],
         "correction_loop": 0,
         "needs_correction": False,
         "done": False,
     }
 
-    # Self-correction loop (same branching idea as the full graph)
     while True:
         state = generate_subqueries(state)
         state = retrieve(state)

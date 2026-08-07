@@ -214,10 +214,11 @@ def poll_session(session_id: str, timeout_s: int = 600) -> dict:
     raise TimeoutError("Timed out while indexing documents.")
 
 
-def ask_question(session_id: str, question: str) -> str:
+def ask_question(session_id: str, question: str, history: list[dict] | None = None) -> str:
+    payload = {"question": question, "history": history or []}
     resp = requests.post(
         f"{API_URL}/sessions/{session_id}/ask",
-        json={"question": question},
+        json=payload,
         timeout=120,
     )
     resp.raise_for_status()
@@ -365,8 +366,8 @@ else:
     meta = st.session_state.doc_meta or {}
     st.markdown("### Active document session")
     st.success(
-        "Same documents are locked in — ask as many questions as you want below. "
-        "Use the sidebar button to upload new documents."
+        "Same documents are locked in — previous answers stay on this page. "
+        "Follow-ups like “describe it” use earlier questions as context."
     )
     m1, m2, m3 = st.columns(3)
     m1.metric("Domain", meta.get("domain") or "—")
@@ -380,18 +381,56 @@ else:
             unsafe_allow_html=True,
         )
 
-    st.markdown("### Step 2 — Ask another question on these documents")
     st.markdown(
         '<div class="feature-banner" style="font-size:0.98rem;">'
-        "🔁 Multi-ask mode ON — your files stay loaded until you clear the session."
+        "🔁 Multi-ask + memory ON — ask follow-ups on the same docs; older Q&A stays visible below."
         "</div>",
         unsafe_allow_html=True,
+    )
+
+    # ---- Always show previous Q&A first (so they never disappear) ----
+    if st.session_state.qa_history:
+        st.markdown("### Your Q&A on these documents")
+        # Chronological: oldest → newest
+        for i, item in enumerate(st.session_state.qa_history):
+            result = item["result"]
+            resolved = (result.get("metadata") or {}).get("resolved_question")
+            st.markdown(
+                f'<div class="qa-bubble"><strong>Q{i + 1}:</strong> {item["question"]}</div>',
+                unsafe_allow_html=True,
+            )
+            if resolved and resolved.strip() != item["question"].strip():
+                st.caption(f"Understood as: {resolved}")
+
+            left, right = st.columns(2)
+            with left:
+                render_persona("Analyst", result.get("analyst"), "persona-analyst")
+            with right:
+                render_persona("Auditor", result.get("auditor"), "persona-auditor")
+
+            meta_r = result.get("metadata") or {}
+            with st.expander(f"Details for Q{i + 1}"):
+                st.write(
+                    {
+                        "domain": result.get("domain"),
+                        "resolved_question": meta_r.get("resolved_question"),
+                        "ranked_hits": meta_r.get("num_ranked_hits"),
+                        "sub_queries": meta_r.get("sub_queries"),
+                    }
+                )
+            st.divider()
+
+    # ---- Ask box at the bottom ----
+    st.markdown("### Ask the next question")
+    st.caption(
+        "Tip: you can say “describe it in detail” or “explain more” — "
+        "the app remembers your earlier questions in this session."
     )
 
     with st.form("ask_form", clear_on_submit=True):
         question = st.text_area(
             "Your question",
-            placeholder="e.g. What is the notice period?  /  Who is liable for damages?",
+            placeholder="e.g. Explain Cognidocs in brief  /  describe it whole  /  What are the key features?",
             height=100,
         )
         asked = st.form_submit_button(
@@ -405,16 +444,29 @@ else:
             st.error("Please enter a question.")
         else:
             try:
-                with st.spinner("Sending question..."):
-                    ask_id = ask_question(st.session_state.doc_session_id, question.strip())
-                payload = poll_ask(ask_id)
+                # Build chat history from prior answers for follow-up understanding
+                history_payload = []
+                for item in st.session_state.qa_history:
+                    ans = ((item.get("result") or {}).get("analyst") or {}).get("answer") or ""
+                    history_payload.append(
+                        {"question": item["question"], "answer": ans[:800]}
+                    )
+
+                with st.spinner("Answering (previous Q&A stay on this page)..."):
+                    ask_id = ask_question(
+                        st.session_state.doc_session_id,
+                        question.strip(),
+                        history=history_payload,
+                    )
+                    payload = poll_ask(ask_id)
+
                 result = payload.get("result") or {}
                 if result.get("status") == "failed" or payload.get("status") == "failed":
                     st.error(result.get("error") or "Question failed.")
                 else:
-                    st.session_state.qa_history.insert(
-                        0,
-                        {"question": question.strip(), "result": result},
+                    # Append so older answers remain above
+                    st.session_state.qa_history.append(
+                        {"question": question.strip(), "result": result}
                     )
                     st.rerun()
             except requests.exceptions.ConnectionError:
@@ -423,31 +475,3 @@ else:
                 st.error("API timed out. Check uvicorn / Qdrant and try again.")
             except Exception as exc:
                 st.error(f"Something went wrong: {exc}")
-
-    # Q&A history
-    if st.session_state.qa_history:
-        st.markdown("### Your Q&A on these documents")
-        for i, item in enumerate(st.session_state.qa_history):
-            result = item["result"]
-            st.markdown(
-                f'<div class="qa-bubble"><strong>Q{len(st.session_state.qa_history) - i}:</strong> '
-                f'{item["question"]}</div>',
-                unsafe_allow_html=True,
-            )
-            left, right = st.columns(2)
-            with left:
-                render_persona("Analyst", result.get("analyst"), "persona-analyst")
-            with right:
-                render_persona("Auditor", result.get("auditor"), "persona-auditor")
-
-            meta_r = result.get("metadata") or {}
-            with st.expander("Details / raw JSON"):
-                st.write(
-                    {
-                        "domain": result.get("domain"),
-                        "ranked_hits": meta_r.get("num_ranked_hits"),
-                        "sub_queries": meta_r.get("sub_queries"),
-                    }
-                )
-                st.json(result)
-            st.divider()

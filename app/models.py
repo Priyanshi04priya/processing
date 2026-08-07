@@ -76,6 +76,8 @@ class AskRequest(BaseModel):
     """Ask a question against an already-indexed session."""
 
     question: str
+    # Optional prior turns so follow-ups like "describe it" work
+    history: list[dict[str, str]] = Field(default_factory=list)
 
 
 class AskSubmitResponse(BaseModel):

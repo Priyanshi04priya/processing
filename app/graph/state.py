@@ -16,6 +16,10 @@ class GraphState(TypedDict, total=False):
     job_id: str
     question: str
     file_paths: list[str]
+    # Prior Q&A in this session so follow-ups like "describe it" make sense
+    chat_history: list[dict[str, str]]
+    # Clarified question after resolving pronouns from history
+    resolved_question: str
 
     # After ingest
     sections: list[dict[str, Any]]
