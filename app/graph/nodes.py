@@ -325,6 +325,104 @@ def _persona_prompt(role: str, domain: str, question: str, context: str) -> list
     return [SystemMessage(content=system), HumanMessage(content=user)]
 
 
+def _demo_citations(hits: list[dict[str, Any]], limit: int = 3) -> list[dict[str, Any]]:
+    return [
+        {
+            "source": h.get("source", "unknown"),
+            "clause": (h.get("text") or "")[:500],
+            "score": float(h.get("rerank_score", h.get("score", 0))),
+        }
+        for h in hits[:limit]
+    ]
+
+
+def _extractive_demo_answers(
+    question: str,
+    domain: str,
+    hits: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Build readable Analyst/Auditor answers from retrieved text when no OpenAI key is set.
+
+    This is NOT an LLM answer — it quotes the best matching passages so beginners
+    can still see what the RAG pipeline found.
+    """
+    citations = _demo_citations(hits)
+
+    if not hits:
+        empty = {
+            "answer": (
+                "No relevant passages were found in your documents for this question. "
+                "Try a simpler question, or upload a document that actually contains the topic."
+            ),
+            "confidence": 0.1,
+            "citations": [],
+            "justification": [
+                "Ran retrieval + re-ranking.",
+                "Nothing scored high enough to keep.",
+                "Tip: set OPENAI_API_KEY in .env for full GPT explanations.",
+            ],
+        }
+        return empty, {
+            **empty,
+            "answer": (
+                "Auditor check: retrieval returned no usable evidence, so no claim can be verified."
+            ),
+        }
+
+    # Quote the top passages clearly
+    quoted_parts = []
+    for i, h in enumerate(hits[:3], start=1):
+        text = (h.get("text") or "").strip()
+        source = h.get("source", "unknown")
+        page = h.get("page", "?")
+        quoted_parts.append(f"Passage {i} (from {source}, page {page}):\n{text}")
+
+    evidence = "\n\n".join(quoted_parts)
+
+    analyst = {
+        "answer": (
+            f"**Demo mode (no OpenAI API key)** — domain detected: **{domain}**\n\n"
+            f"**Your question:** {question}\n\n"
+            f"Here are the most relevant excerpts found in your documents:\n\n"
+            f"{evidence}\n\n"
+            "—\n"
+            "This is extractive RAG output (quoted text only). "
+            "Add `OPENAI_API_KEY` in `.env` to get a real Analyst explanation written by GPT-4.1 mini."
+        ),
+        "confidence": min(0.55, 0.3 + 0.1 * len(hits)),
+        "citations": citations,
+        "justification": [
+            f"Detected document domain as {domain}.",
+            f"Ran semantic search and kept {len(hits)} re-ranked passage(s).",
+            "Quoted the top passages below because no OpenAI key is configured.",
+            "Set OPENAI_API_KEY for dual-persona GPT answers with reasoning.",
+        ],
+    }
+
+    auditor = {
+        "answer": (
+            f"**Demo mode Auditor review**\n\n"
+            f"Evidence was retrieved for: “{question}”.\n\n"
+            f"I found {len(hits)} passage(s). Top source: "
+            f"**{hits[0].get('source', 'unknown')}** "
+            f"(re-rank score {float(hits[0].get('rerank_score', 0)):.3f}).\n\n"
+            "Caveats without an LLM:\n"
+            "- These quotes are raw excerpts, not a verified legal/HR interpretation.\n"
+            "- Confirm the full clause in the original file before relying on it.\n"
+            "- Add OPENAI_API_KEY for a proper Auditor critique with gap analysis."
+        ),
+        "confidence": min(0.5, 0.25 + 0.1 * len(hits)),
+        "citations": citations,
+        "justification": [
+            "Checked that retrieval returned at least one passage.",
+            "Flagged that extractive quotes are not a substitute for expert review.",
+            "Recommend enabling OpenAI for full Auditor persona output.",
+        ],
+    }
+    return analyst, auditor
+
+
 def generate_answers(state: GraphState) -> GraphState:
     """Produce Analyst + Auditor answers with confidence, citations, justification."""
     logger.info("[%s] generate_answers", state.get("job_id"))
@@ -333,28 +431,10 @@ def generate_answers(state: GraphState) -> GraphState:
     question = state["question"]
     context = _build_context(hits) if hits else "(No relevant passages retrieved.)"
 
-    # Offline / no-key fallback so the pipeline still runs for demos
+    # No API key → still show useful excerpts from the documents
     if not has_openai_key():
-        demo = {
-            "answer": (
-                f"[Demo mode — set OPENAI_API_KEY] Based on {len(hits)} passages "
-                f"in the {domain} domain for: {question}"
-            ),
-            "confidence": 0.35 if hits else 0.1,
-            "citations": [
-                {
-                    "source": h.get("source", "unknown"),
-                    "clause": h.get("text", "")[:300],
-                    "score": float(h.get("rerank_score", 0)),
-                }
-                for h in hits[:3]
-            ],
-            "justification": [
-                "Retrieved and re-ranked document passages.",
-                "OPENAI_API_KEY not set — returning structured demo answer.",
-            ],
-        }
-        return {**state, "analyst": demo, "auditor": {**demo, "answer": "Auditor demo: verify sources before relying on this answer."}}
+        analyst, auditor = _extractive_demo_answers(question, domain, hits)
+        return {**state, "analyst": analyst, "auditor": auditor}
 
     try:
         llm = _llm()

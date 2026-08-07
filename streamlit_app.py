@@ -22,6 +22,24 @@ st.caption(
     "RAG answers from Analyst + Auditor personas."
 )
 
+st.info(
+    "**Without an OpenAI API key** the app still searches your documents and shows "
+    "the best matching excerpts (demo mode). "
+    "For full GPT explanations, add `OPENAI_API_KEY` to your `.env` file and restart the API."
+)
+
+with st.sidebar.expander("What are sample/test files?"):
+    st.markdown(
+        """
+**`sample_docs/`** — example documents to try the app:
+- `hr_policy.eml` — sample HR email
+- `sample_service_agreement.docx` — sample legal contract
+
+**`tests/`** — automated unit tests for developers (`pytest`).  
+They are **not** used by the Streamlit UI. You can ignore them while learning.
+"""
+    )
+
 with st.form("query_form"):
     uploaded = st.file_uploader(
         "Documents",
@@ -87,17 +105,18 @@ def render_persona(title: str, persona: dict | None) -> None:
     conf = float(persona.get("confidence") or 0)
     st.subheader(title)
     st.metric("Confidence", f"{conf:.0%}")
-    st.write(persona.get("answer") or "—")
+    # Markdown so demo-mode headings/bold render nicely
+    st.markdown(persona.get("answer") or "—")
 
     just = persona.get("justification") or []
     if just:
-        with st.expander("Step-by-step justification"):
+        with st.expander("Step-by-step justification", expanded=True):
             for i, step in enumerate(just, 1):
                 st.markdown(f"{i}. {step}")
 
     cites = persona.get("citations") or []
     if cites:
-        with st.expander(f"Citations ({len(cites)})"):
+        with st.expander(f"Citations / source excerpts ({len(cites)})", expanded=True):
             for c in cites:
                 st.markdown(
                     f"**{c.get('source', 'unknown')}** "
