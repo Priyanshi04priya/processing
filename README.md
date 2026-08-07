@@ -61,6 +61,13 @@ uvicorn app.main:app --reload --port 8000
 streamlit run streamlit_app.py
 ```
 
+Open http://localhost:8501
+
+**UI flow**
+1. Upload documents once (indexed into Qdrant)
+2. Ask as many questions as you want on the **same** documents
+3. Use sidebar **Clear session / new documents** to upload different files
+
 **Optional Celery mode** — set `SYNC_JOBS=false` in `.env`, then also run:
 
 ```bash

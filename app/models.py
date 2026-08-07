@@ -33,7 +33,7 @@ class PersonaAnswer(BaseModel):
 
 
 class JobResult(BaseModel):
-    """Final structured JSON returned when a job finishes."""
+    """Final structured JSON returned when a job / ask finishes."""
 
     job_id: str
     status: str
@@ -46,8 +46,40 @@ class JobResult(BaseModel):
 
 
 class JobStatusResponse(BaseModel):
-    """Polling response for GET /jobs/{job_id}."""
+    """Polling response for GET /jobs/{job_id} or GET /asks/{ask_id}."""
 
     job_id: str
     status: str
     result: Optional[JobResult] = None
+
+
+class SessionCreateResponse(BaseModel):
+    """Returned when documents are uploaded for multi-ask use."""
+
+    session_id: str
+    status: str = "indexing"
+    message: str = "Documents accepted. Indexing in background."
+
+
+class SessionStatusResponse(BaseModel):
+    """Status of an uploaded document session."""
+
+    session_id: str
+    status: str
+    domain: Optional[str] = None
+    files: list[str] = Field(default_factory=list)
+    num_indexed: int = 0
+    error: Optional[str] = None
+
+
+class AskRequest(BaseModel):
+    """Ask a question against an already-indexed session."""
+
+    question: str
+
+
+class AskSubmitResponse(BaseModel):
+    ask_id: str
+    session_id: str
+    status: str = "queued"
+    message: str = "Question accepted."

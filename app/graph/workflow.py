@@ -113,3 +113,52 @@ def run_rag_pipeline(job_id: str, question: str, file_paths: list[str]) -> dict:
         "done": False,
     }
     return rag_app.invoke(initial)
+
+
+def run_ingest_only(job_id: str, file_paths: list[str]) -> dict:
+    """Upload path: ingest → detect domain → chunk + index into Qdrant."""
+    state: GraphState = {
+        "job_id": job_id,
+        "question": "",
+        "file_paths": file_paths,
+        "correction_loop": 0,
+        "needs_correction": False,
+        "done": False,
+    }
+    state = ingest_documents(state)
+    if state.get("error") or state.get("done"):
+        return state
+    state = detect_domain(state)
+    state = chunk_and_index(state)
+    return state
+
+
+def run_ask_only(job_id: str, question: str, domain: str) -> dict:
+    """
+    Ask path for an already-indexed session.
+    Starts at sub-queries (skips ingest/index) so you can ask many questions
+    on the same documents.
+    """
+    state: GraphState = {
+        "job_id": job_id,
+        "question": question,
+        "file_paths": [],
+        "domain": domain,
+        "correction_loop": 0,
+        "needs_correction": False,
+        "done": False,
+    }
+
+    # Self-correction loop (same branching idea as the full graph)
+    while True:
+        state = generate_subqueries(state)
+        state = retrieve(state)
+        if state.get("error") or state.get("done"):
+            return state
+        state = rerank_hits(state)
+        state = generate_answers(state)
+        if state.get("error") or state.get("done"):
+            return state
+        state = self_correct(state)
+        if state.get("error") or not state.get("needs_correction"):
+            return state
