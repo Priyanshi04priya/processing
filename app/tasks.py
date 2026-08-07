@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from app.celery_app import celery_app
@@ -11,21 +12,17 @@ from app.graph.workflow import run_rag_pipeline
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(bind=True, name="app.tasks.run_query_job")
-def run_query_job(
-    self,
+def execute_query_job(
     job_id: str,
     question: str,
     file_paths: list[str],
 ) -> dict[str, Any]:
     """
-    Background job:
-      1. Run the 8-node LangGraph RAG workflow
-      2. Shape the final state into the API JobResult schema
+    Run the RAG pipeline and shape the API result.
+
+    Used by both Celery workers and the local sync/thread fallback.
     """
     logger.info("Starting job %s", job_id)
-    self.update_state(state="STARTED", meta={"job_id": job_id, "step": "pipeline"})
-
     try:
         final = run_rag_pipeline(job_id=job_id, question=question, file_paths=file_paths)
 
@@ -55,7 +52,7 @@ def run_query_job(
                 "num_indexed": final.get("num_indexed", 0),
                 "num_ranked_hits": len(final.get("ranked_hits") or []),
                 "sub_queries": final.get("sub_queries") or [],
-                "files": [str(p).split("/")[-1] for p in file_paths],
+                "files": [Path(p).name for p in file_paths],
             },
         }
     except Exception as exc:
@@ -67,3 +64,15 @@ def run_query_job(
             "error": str(exc),
             "metadata": {},
         }
+
+
+@celery_app.task(bind=True, name="app.tasks.run_query_job")
+def run_query_job(
+    self,
+    job_id: str,
+    question: str,
+    file_paths: list[str],
+) -> dict[str, Any]:
+    """Celery wrapper around execute_query_job."""
+    self.update_state(state="STARTED", meta={"job_id": job_id, "step": "pipeline"})
+    return execute_query_job(job_id=job_id, question=question, file_paths=file_paths)

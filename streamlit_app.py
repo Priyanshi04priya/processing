@@ -37,35 +37,46 @@ with st.form("query_form"):
     submitted = st.form_submit_button("Ask", type="primary", use_container_width=True)
 
 
+def check_api() -> dict:
+    resp = requests.get(f"{API_URL}/health", timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+
 def submit_job(files, question: str) -> str:
     multipart = [
         ("files", (f.name, f.getvalue(), f.type or "application/octet-stream"))
         for f in files
     ]
+    # Large PDFs + first-time model warm-up can be slow — use a long timeout
     resp = requests.post(
         f"{API_URL}/jobs",
         data={"question": question},
         files=multipart,
-        timeout=60,
+        timeout=300,
     )
     resp.raise_for_status()
     return resp.json()["job_id"]
 
 
-def poll_job(job_id: str, timeout_s: int = 300) -> dict:
+def poll_job(job_id: str, timeout_s: int = 900) -> dict:
     """Poll GET /jobs/{id} until completed / failed or timeout."""
     start = time.time()
     placeholder = st.empty()
     while time.time() - start < timeout_s:
-        resp = requests.get(f"{API_URL}/jobs/{job_id}", timeout=30)
+        resp = requests.get(f"{API_URL}/jobs/{job_id}", timeout=60)
         resp.raise_for_status()
         data = resp.json()
         status = data.get("status", "unknown")
-        placeholder.info(f"Job `{job_id}` → **{status}**")
+        elapsed = int(time.time() - start)
+        placeholder.info(f"Job `{job_id}` → **{status}** ({elapsed}s)")
         if status in {"completed", "failed"}:
             return data
         time.sleep(2)
-    raise TimeoutError("Timed out waiting for the job to finish.")
+    raise TimeoutError(
+        "Timed out waiting for the job. First run can take several minutes "
+        "while embedding models download. Check the API terminal for errors."
+    )
 
 
 def render_persona(title: str, persona: dict | None) -> None:
@@ -102,11 +113,20 @@ if submitted:
         st.error("Please enter a question.")
     else:
         try:
+            with st.spinner("Checking API..."):
+                health = check_api()
+            st.caption(
+                f"API ok · sync_jobs={health.get('sync_jobs')} · "
+                f"uploads={health.get('upload_dir')}"
+            )
+
             with st.spinner("Uploading and queueing job..."):
                 job_id = submit_job(uploaded, question.strip())
             st.success(f"Queued job `{job_id}`")
 
-            with st.spinner("Running 8-node RAG pipeline (this may take a minute)..."):
+            with st.spinner(
+                "Running RAG pipeline… first run may download models (2–5 min)."
+            ):
                 payload = poll_job(job_id)
 
             result = payload.get("result") or {}
@@ -136,8 +156,17 @@ if submitted:
 
         except requests.exceptions.ConnectionError:
             st.error(
-                f"Cannot reach API at `{API_URL}`. "
-                "Start FastAPI with: `uvicorn app.main:app --reload`"
+                f"Cannot reach API at `{API_URL}`.\n\n"
+                "Start FastAPI first:\n"
+                "`uvicorn app.main:app --reload --port 8000`"
+            )
+        except requests.exceptions.ReadTimeout:
+            st.error(
+                "API timed out.\n\n"
+                "1. Make sure Qdrant is running (`docker compose up -d`)\n"
+                "2. First run downloads AI models — wait and retry\n"
+                "3. Check the uvicorn terminal for errors\n"
+                "4. In `.env` keep `SYNC_JOBS=true` (default) so Celery is not required"
             )
         except Exception as exc:
             st.error(f"Something went wrong: {exc}")

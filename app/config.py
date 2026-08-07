@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     # Relative paths are resolved against PROJECT_ROOT (fixes Windows Celery CWD issues)
     upload_dir: str = "uploads"
 
+    # true = run jobs in a local thread (easiest on Windows, no Celery needed)
+    # false = use Celery + Redis
+    sync_jobs: bool = True
+
     chunk_size: int = 1000
     chunk_overlap: int = 200
 

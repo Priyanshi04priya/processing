@@ -49,17 +49,26 @@ cp .env.example .env
 > Without an API key the pipeline still runs in **demo mode** (keyword domain
 > detection + structured placeholder answers) so you can test retrieval locally.
 
-### 4. Start the three processes
+### 4. Start the processes
+
+**Easiest local mode (recommended, especially on Windows)** — Celery not required when `SYNC_JOBS=true`:
 
 ```bash
-# Terminal 1 — API
+# Terminal 1 — API (also runs jobs in a background thread)
 uvicorn app.main:app --reload --port 8000
 
-# Terminal 2 — Celery worker
-celery -A app.celery_app.celery_app worker --loglevel=info
-
-# Terminal 3 — Streamlit UI
+# Terminal 2 — Streamlit UI
 streamlit run streamlit_app.py
+```
+
+**Optional Celery mode** — set `SYNC_JOBS=false` in `.env`, then also run:
+
+```bash
+# Windows:
+celery -A app.celery_app.celery_app worker --loglevel=info --pool=solo
+
+# Mac/Linux:
+celery -A app.celery_app.celery_app worker --loglevel=info
 ```
 
 Open http://localhost:8501 and upload a document.
@@ -129,13 +138,11 @@ sample_docs/           # Example EML
 
 1. Each uploaded job gets its **own Qdrant collection** (`job_<uuid>`).
 2. Self-correction re-runs sub-query generation up to `MAX_CORRECTION_LOOPS` (default 2).
-3. Keep Redis and Qdrant running via Docker — the API and Celery worker need both.
-4. First run downloads embedding + CrossEncoder models (one-time, ~100MB).
-5. **Windows:** start Celery with the solo pool (prefork does not work well on Windows):
+3. Keep **Qdrant** running (`docker compose up -d`). Redis is optional when `SYNC_JOBS=true`.
+4. First run downloads embedding + CrossEncoder models (one-time, can take a few minutes).
+5. **Windows tip:** keep `SYNC_JOBS=true` in `.env` so you only need API + Streamlit + Qdrant.
+6. If you use Celery on Windows:
 
 ```bash
 celery -A app.celery_app.celery_app worker --loglevel=info --pool=solo
 ```
-
-6. Uploaded files are saved under an **absolute** `uploads/` path so the Celery worker
-   always finds them, even if you start processes from different folders.

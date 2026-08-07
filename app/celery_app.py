@@ -20,4 +20,15 @@ celery_app.conf.update(
     task_track_started=True,
     result_expires=3600 * 24,  # keep results 24h
     broker_connection_retry_on_startup=True,
+    # Fail fast if Redis is down (avoids 60s Streamlit read timeouts)
+    broker_transport_options={
+        "socket_timeout": 5,
+        "socket_connect_timeout": 5,
+    },
+    redis_socket_timeout=5,
+    redis_socket_connect_timeout=5,
+    result_backend_transport_options={
+        "socket_timeout": 5,
+        "socket_connect_timeout": 5,
+    },
 )

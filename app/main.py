@@ -1,25 +1,31 @@
 """
-FastAPI entrypoint — two REST endpoints behind a Celery + Redis queue.
+FastAPI entrypoint — two REST endpoints.
 
   POST /jobs          → upload docs + question, returns job_id
   GET  /jobs/{job_id} → poll status / fetch dual-persona JSON result
+
+By default jobs run in a local background thread (easiest on Windows).
+Set SYNC_JOBS=false in .env to use Celery + Redis instead.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
+import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
-from celery.result import AsyncResult
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.document_loader import SUPPORTED_EXTENSIONS
 from app.models import JobStatusResponse, JobSubmitResponse
-from app.tasks import run_query_job
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="AI Document Query Engine",
@@ -37,15 +43,50 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# In-memory store for local/thread jobs (and status while running)
+_local_jobs: dict[str, dict[str, Any]] = {}
+_local_lock = threading.Lock()
+
 
 def _safe_filename(name: str) -> str:
     """Keep the extension; strip path separators and odd characters for Windows safety."""
-    # Normalize Windows/Unix separators before taking the basename
     base = name.replace("\\", "/").split("/")[-1]
     stem = Path(base).stem
     ext = Path(base).suffix.lower()
     stem = re.sub(r"[^\w.\- ]+", "_", stem).strip() or "upload"
     return f"{stem}{ext}"
+
+
+def _set_local(job_id: str, payload: dict[str, Any]) -> None:
+    with _local_lock:
+        _local_jobs[job_id] = payload
+
+
+def _get_local(job_id: str) -> dict[str, Any] | None:
+    with _local_lock:
+        return _local_jobs.get(job_id)
+
+
+def _run_local_job(job_id: str, question: str, file_paths: list[str]) -> None:
+    """Background thread target — runs the full RAG pipeline."""
+    from app.tasks import execute_query_job
+
+    _set_local(job_id, {"job_id": job_id, "status": "running", "question": question})
+    result = execute_query_job(job_id=job_id, question=question, file_paths=file_paths)
+    _set_local(job_id, result)
+
+
+def _enqueue_celery(job_id: str, question: str, file_paths: list[str]) -> None:
+    from app.tasks import run_query_job
+
+    run_query_job.apply_async(
+        kwargs={
+            "job_id": job_id,
+            "question": question,
+            "file_paths": file_paths,
+        },
+        task_id=job_id,
+    )
 
 
 @app.on_event("startup")
@@ -55,7 +96,11 @@ def _ensure_upload_dir() -> None:
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "upload_dir": str(settings.upload_path)}
+    return {
+        "status": "ok",
+        "upload_dir": str(settings.upload_path),
+        "sync_jobs": settings.sync_jobs,
+    }
 
 
 @app.post("/jobs", response_model=JobSubmitResponse)
@@ -63,9 +108,7 @@ async def submit_job(
     question: str = Form(..., description="Your question about the documents"),
     files: list[UploadFile] = File(..., description="PDF, DOCX, or EML files"),
 ) -> JobSubmitResponse:
-    """
-    Accept documents + a question, save files to disk, and enqueue a Celery job.
-    """
+    """Accept documents + a question, save files, and start processing."""
     if not question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
     if not files:
@@ -88,45 +131,80 @@ async def submit_job(
         dest = (job_dir / name).resolve()
         with dest.open("wb") as out:
             shutil.copyfileobj(upload.file, out)
-        # Absolute path so Celery workers find the file even if CWD differs (common on Windows)
         saved_paths.append(str(dest))
 
-    # Offload to Celery + Redis — use job_id as Celery task_id for easy polling
-    run_query_job.apply_async(
-        kwargs={
-            "job_id": job_id,
-            "question": question.strip(),
-            "file_paths": saved_paths,
-        },
-        task_id=job_id,
-    )
+    q = question.strip()
+
+    # Local thread mode (default) — no Redis/Celery required
+    if settings.sync_jobs:
+        _set_local(job_id, {"job_id": job_id, "status": "queued", "question": q})
+        thread = threading.Thread(
+            target=_run_local_job,
+            args=(job_id, q, saved_paths),
+            daemon=True,
+            name=f"job-{job_id[:8]}",
+        )
+        thread.start()
+        return JobSubmitResponse(
+            job_id=job_id,
+            status="queued",
+            message="Job accepted (local background thread).",
+        )
+
+    # Celery + Redis mode
+    try:
+        _enqueue_celery(job_id, q, saved_paths)
+    except Exception as exc:
+        logger.warning("Celery enqueue failed (%s); falling back to local thread", exc)
+        _set_local(job_id, {"job_id": job_id, "status": "queued", "question": q})
+        threading.Thread(
+            target=_run_local_job,
+            args=(job_id, q, saved_paths),
+            daemon=True,
+            name=f"job-{job_id[:8]}",
+        ).start()
+        return JobSubmitResponse(
+            job_id=job_id,
+            status="queued",
+            message="Celery unavailable — ran with local background thread instead.",
+        )
 
     return JobSubmitResponse(job_id=job_id, status="queued")
 
 
 @app.get("/jobs/{job_id}", response_model=JobStatusResponse)
 def get_job(job_id: str) -> JobStatusResponse:
-    """Poll Celery for job status and return the structured result when ready."""
-    # task_id was set to job_id in submit_job, so lookup is direct
-    result = AsyncResult(job_id, app=run_query_job.app)
+    """Poll job status (local store first, then Celery)."""
+    local = _get_local(job_id)
+    if local is not None:
+        status = local.get("status", "pending")
+        if status in {"queued", "running", "pending"}:
+            return JobStatusResponse(job_id=job_id, status=status)
+        return JobStatusResponse(job_id=job_id, status=status, result=local)
+
+    # Celery lookup (only needed when SYNC_JOBS=false)
+    try:
+        from celery.result import AsyncResult
+        from app.tasks import run_query_job
+
+        result = AsyncResult(job_id, app=run_query_job.app)
+    except Exception as exc:
+        return JobStatusResponse(
+            job_id=job_id,
+            status="failed",
+            result={"job_id": job_id, "status": "failed", "error": str(exc)},
+        )
 
     if result.state == "PENDING":
         return JobStatusResponse(job_id=job_id, status="pending")
-
     if result.state in {"STARTED", "RETRY"}:
         return JobStatusResponse(job_id=job_id, status="running")
-
     if result.state == "FAILURE":
         return JobStatusResponse(
             job_id=job_id,
             status="failed",
-            result={
-                "job_id": job_id,
-                "status": "failed",
-                "error": str(result.result),
-            },
+            result={"job_id": job_id, "status": "failed", "error": str(result.result)},
         )
-
     if result.state == "SUCCESS":
         payload = result.result or {}
         return JobStatusResponse(
@@ -134,5 +212,4 @@ def get_job(job_id: str) -> JobStatusResponse:
             status=payload.get("status", "completed"),
             result=payload,
         )
-
     return JobStatusResponse(job_id=job_id, status=str(result.state).lower())
