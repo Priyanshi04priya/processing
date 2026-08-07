@@ -2,7 +2,8 @@
 # Convenience launcher — starts API, Celery worker, and Streamlit.
 # Prerequisites: Redis + Qdrant already running (docker compose up -d)
 set -euo pipefail
-cd "$(dirname "$0")"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
 
 if [[ -f .venv/bin/activate ]]; then
   # shellcheck disable=SC1091
