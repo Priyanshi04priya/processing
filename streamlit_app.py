@@ -316,8 +316,6 @@ with st.sidebar:
         "Domains auto-detected: Legal · Insurance · HR · Finance. "
         "Answers come from Analyst + Auditor personas."
     )
-    st.markdown("### Sample files")
-    st.caption("`sample_docs/hr_policy.eml` and `sample_service_agreement.docx`")
     if st.button("Clear session / new documents", use_container_width=True):
         st.session_state.doc_session_id = None
         st.session_state.doc_meta = {}
