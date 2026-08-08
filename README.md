@@ -138,7 +138,6 @@ app/
     workflow.py        # Graph + self-correction edges
 streamlit_app.py       # Frontend
 docker-compose.yml     # Qdrant + Redis
-sample_docs/           # Example EML
 ```
 
 ## Notes for beginners
