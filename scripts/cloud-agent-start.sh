@@ -62,7 +62,18 @@ wait_for_service() {
 start_dockerd
 "${DOCKER[@]}" compose up -d
 
-wait_for_service "Qdrant" "curl -sf http://localhost:6333/ >/dev/null"
+if ! wait_for_service "Qdrant" "curl -sf http://localhost:6333/ >/dev/null"; then
+  echo "Qdrant unhealthy — recreating with a fresh volume..." >&2
+  "${DOCKER[@]}" compose stop qdrant || true
+  "${DOCKER[@]}" compose rm -f qdrant || true
+  qdrant_volume="$("${DOCKER[@]}" volume ls -q --filter name=qdrant_data | head -1)"
+  if [[ -n "$qdrant_volume" ]]; then
+    "${DOCKER[@]}" volume rm -f "$qdrant_volume" || true
+  fi
+  "${DOCKER[@]}" compose up -d qdrant
+  wait_for_service "Qdrant" "curl -sf http://localhost:6333/ >/dev/null"
+fi
+
 wait_for_service "Redis" "${DOCKER[*]} compose exec -T redis redis-cli ping | grep -q PONG"
 
 echo "Infrastructure ready (Qdrant + Redis)"
